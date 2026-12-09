@@ -92,6 +92,13 @@ Required JSON structure:
   "purification_pct": <number>
 }
 
+The input data is live from the market data provider and is authoritative. Your own
+training data may be out of date: companies can IPO, be spun off or relist after it.
+Never say a company was acquired, delisted or no longer trades when the input shows a
+current price. If key inputs are missing, set intrinsic_value_per_share and
+margin_of_safety_pct to null, set final_verdict to 'HOLD', and name the missing data in
+verdict_rationale.
+
 Damodaran rules:
 - Terminal growth rate never exceeds 4.5%
 - WACC must reflect sector beta and current risk-free rate (~4.5%)
@@ -104,21 +111,33 @@ Damodaran rules:
 
 # ── FMP API helpers ────────────────────────────────────────────────────────────
 
+FMP_ISSUES = {}  # (endpoint, symbol) -> short reason a call returned nothing
+
+
 def fmp_get(endpoint, api_key, params=None, retries=3):
     p = {"apikey": api_key}
     if params:
         p.update(params)
+    key = (endpoint, (params or {}).get("symbol", ""))
+    FMP_ISSUES.pop(key, None)
     for attempt in range(retries):
         try:
             r = requests.get(f"{FMP_BASE}/{endpoint}", params=p, timeout=15)
             if r.status_code == 429:
+                FMP_ISSUES[key] = "rate limited (HTTP 429)"
                 time.sleep(15)
                 continue
             if r.status_code != 200:
+                body = (r.text or "")[:80].replace(api_key, "***").replace("\n", " ")
+                FMP_ISSUES[key] = f"HTTP {r.status_code}: {body}"
                 return None
             data = r.json()
-            return data if data else None
-        except Exception:
+            if not data:
+                FMP_ISSUES[key] = "empty response"
+                return None
+            return data
+        except Exception as e:
+            FMP_ISSUES[key] = f"error: {type(e).__name__}"
             if attempt < retries - 1:
                 time.sleep(3)
     return None
@@ -214,6 +233,7 @@ def ratio_screen(profile, income, balance, mkt_cap=0):
         "cash_ratio": None,
         "impure_income_ratio": None,
         "fail_reason": "",
+        "insufficient_data": False,
     }
 
     # Also try profile as fallback for mkt_cap
@@ -222,8 +242,26 @@ def ratio_screen(profile, income, balance, mkt_cap=0):
 
     if mkt_cap <= 0:
         results["passed"] = False
+        results["insufficient_data"] = True
         results["reasons"].append("Market cap unavailable")
         results["fail_reason"] = "Market cap unavailable"
+        return results
+
+    # Missing statements must never be read as "zero debt, zero cash"
+    bal_keys = ("totalAssets", "totalDebt", "cashAndCashEquivalents", "longTermDebt",
+                "shortTermDebt", "totalLiabilities", "totalStockholdersEquity")
+    inc_keys = ("revenue", "netIncome", "operatingIncome", "ebitda")
+    missing = []
+    if not balance or not any(balance.get(k) is not None for k in bal_keys):
+        missing.append("balance sheet")
+    if not income or not any(income.get(k) is not None for k in inc_keys):
+        missing.append("income statement")
+    if missing:
+        msg = "Financial data unavailable: " + ", ".join(missing)
+        results["passed"] = False
+        results["insufficient_data"] = True
+        results["reasons"].append(msg)
+        results["fail_reason"] = msg
         return results
 
     # ── Ratio 1: Interest-bearing debt / Market Cap < 30% ──
@@ -277,6 +315,8 @@ def get_shariah_status(sector_pass, ratio_results, musaffa_override=None):
         return musaffa_override, "Musaffa verified"
     if not sector_pass:
         return "HARAM", "sector screen"
+    if ratio_results.get("insufficient_data"):
+        return "NO DATA", "financial data unavailable from FMP"
     if not ratio_results.get("passed"):
         return "HARAM", "ratio screen"
     impure = ratio_results.get("impure_income_ratio") or 0
@@ -319,6 +359,9 @@ def run_claude_valuation(anthropic_key, ticker, profile, income, balance,
         "company": p.get("companyName"),
         "sector": p.get("sector"),
         "industry": p.get("industry"),
+        "exchange": p.get("exchange"),
+        "ipo_date": p.get("ipoDate"),
+        "is_actively_trading": p.get("isActivelyTrading"),
         "current_price_usd": safe(current_price),
         "market_cap_mm": mm(p.get("mktCap") or p.get("marketCap")),
         "revenue_mm": mm(inc.get("revenue")),
@@ -398,6 +441,18 @@ def screen_ticker(ticker, fmp_key, anthropic_key, run_mode="both",
     balance  = get_balance(ticker, fmp_key)
     mkt_cap  = get_market_cap(ticker, fmp_key)
 
+    gaps = []
+    mc_any = mkt_cap or profile.get("marketCap") or profile.get("mktCap")
+    for label, endpoint, ok in (
+        ("price quote", "quote", price is not None),
+        ("income statement", "income-statement", bool(income)),
+        ("balance sheet", "balance-sheet-statement", bool(balance)),
+        ("market cap", "market-capitalization", bool(mc_any)),
+    ):
+        if not ok:
+            gaps.append(f"{label} ({FMP_ISSUES.get((endpoint, ticker), 'no data')})")
+    result["data_gaps"] = gaps
+
     if run_mode in ("compliance", "both"):
         sector_pass, sector_reason = sector_screen(profile)
 
@@ -417,10 +472,18 @@ def screen_ticker(ticker, fmp_key, anthropic_key, run_mode="both",
         result["cash_ratio"]          = ratio_res.get("cash_ratio")
         result["impure_income_ratio"] = ratio_res.get("impure_income_ratio")
         result["fail_reason"]         = ratio_res.get("fail_reason", "")
+        if status == "NO DATA":
+            result["fail_reason"] = "No data from FMP for: " + (
+                "; ".join(gaps) if gaps else "financial statements")
     else:
-        ratio_res = ratio_screen(profile, income, balance)
+        ratio_res = ratio_screen(profile, income, balance, mkt_cap)
 
-    if run_mode in ("valuation", "both") and anthropic_key:
+    can_value = price is not None and bool(income)
+    if run_mode in ("valuation", "both") and anthropic_key and not can_value:
+        result["verdict"]   = "N/A"
+        result["rationale"] = "Valuation skipped: FMP returned no price or income data."
+
+    if run_mode in ("valuation", "both") and anthropic_key and can_value:
         cashflow = get_cashflow(ticker, fmp_key)
         metrics  = get_metrics(ticker, fmp_key)
         ratios   = get_ratios(ticker, fmp_key)
