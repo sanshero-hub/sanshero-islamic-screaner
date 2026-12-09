@@ -4,8 +4,13 @@ AAOIFI Standard No. 21 Shariah Screening + Damodaran DCF Valuation
 FMP Stable API (post August 2025)
 """
 
-import json, time, requests
+import json, os, re, time, requests
 import anthropic
+
+try:
+    import edgar          # free SEC EDGAR fallback (edgar.py in the same folder)
+except Exception:
+    edgar = None
 
 FMP_BASE = "https://financialmodelingprep.com/stable"
 
@@ -112,6 +117,25 @@ Damodaran rules:
 # ── FMP API helpers ────────────────────────────────────────────────────────────
 
 FMP_ISSUES = {}  # (endpoint, symbol) -> short reason a call returned nothing
+FMP_RESTRICTED = {}   # symbol -> time FMP first answered HTTP 402 (not on this plan's symbol list)
+RESTRICTED_TTL = 3600
+
+
+def _fmp_restricted(sym):
+    ts = FMP_RESTRICTED.get(sym)
+    return bool(ts) and time.time() - ts < RESTRICTED_TTL
+
+
+def _secret(name):
+    """Read a setting from the environment, then from Streamlit secrets."""
+    v = os.environ.get(name)
+    if not v:
+        try:
+            import streamlit as st
+            v = st.secrets.get(name)
+        except Exception:
+            v = None
+    return (v or "").strip()
 
 
 def fmp_get(endpoint, api_key, params=None, retries=3):
@@ -120,6 +144,10 @@ def fmp_get(endpoint, api_key, params=None, retries=3):
         p.update(params)
     key = (endpoint, (params or {}).get("symbol", ""))
     FMP_ISSUES.pop(key, None)
+    sym = key[1]
+    if endpoint != "profile" and sym and _fmp_restricted(sym):
+        FMP_ISSUES[key] = "skipped - symbol not on the FMP plan (HTTP 402 earlier)"
+        return None
     for attempt in range(retries):
         try:
             r = requests.get(f"{FMP_BASE}/{endpoint}", params=p, timeout=15)
@@ -130,6 +158,8 @@ def fmp_get(endpoint, api_key, params=None, retries=3):
             if r.status_code != 200:
                 body = (r.text or "")[:80].replace(api_key, "***").replace("\n", " ")
                 FMP_ISSUES[key] = f"HTTP {r.status_code}: {body}"
+                if r.status_code == 402 and endpoint != "profile" and sym:
+                    FMP_RESTRICTED[sym] = time.time()
                 return None
             data = r.json()
             if not data:
@@ -158,23 +188,35 @@ def get_market_cap(ticker, api_key):
     return 0
 
 
+def _edgar_part(ticker, part):
+    """One statement from SEC EDGAR, or None (reason stored in FMP_ISSUES)."""
+    if edgar is None:
+        FMP_ISSUES[("edgar-" + part, ticker)] = "edgar.py is missing from the repo"
+        return None
+    bundle = edgar.get_statements(ticker)
+    why = bundle.get("issues", {}).get(part)
+    if why:
+        FMP_ISSUES[("edgar-" + part, ticker)] = why
+    return bundle.get(part)
+
+
 def get_income(ticker, api_key):
     """Returns income statement — revenue, netIncome, ebitda, interestExpense"""
     data = fmp_get("income-statement", api_key, {"symbol": ticker, "limit": 1})
-    return data[0] if data else None
+    return data[0] if data else _edgar_part(ticker, "income")
 
 
 def get_balance(ticker, api_key):
     """Returns balance sheet — totalDebt, shortTermDebt, longTermDebt,
        cashAndCashEquivalents, shortTermInvestments, totalAssets"""
     data = fmp_get("balance-sheet-statement", api_key, {"symbol": ticker, "limit": 1})
-    return data[0] if data else None
+    return data[0] if data else _edgar_part(ticker, "balance")
 
 
 def get_cashflow(ticker, api_key):
     """Returns cash flow — freeCashFlow, capitalExpenditure"""
     data = fmp_get("cash-flow-statement", api_key, {"symbol": ticker, "limit": 1})
-    return data[0] if data else None
+    return data[0] if data else _edgar_part(ticker, "cashflow")
 
 
 def get_metrics(ticker, api_key):
@@ -189,12 +231,52 @@ def get_ratios(ticker, api_key):
     return data[0] if data else None
 
 
-def get_quote(ticker, api_key):
+def _finnhub_quote(ticker):
+    """Optional last resort. Needs FINNHUB_API_KEY (free key) in the app secrets."""
+    key = _secret("FINNHUB_API_KEY")
+    if not key:
+        return None
+    try:
+        r = requests.get("https://finnhub.io/api/v1/quote",
+                         params={"symbol": ticker, "token": key}, timeout=15)
+        if r.status_code != 200:
+            FMP_ISSUES[("finnhub", ticker)] = f"HTTP {r.status_code}"
+            return None
+        price = (r.json() or {}).get("c") or None
+        if not price:
+            FMP_ISSUES[("finnhub", ticker)] = "no price returned"
+            return None
+        hi = lo = None
+        m = requests.get("https://finnhub.io/api/v1/stock/metric",
+                         params={"symbol": ticker, "metric": "all", "token": key}, timeout=15)
+        if m.status_code == 200:
+            met = (m.json() or {}).get("metric") or {}
+            hi, lo = met.get("52WeekHigh"), met.get("52WeekLow")
+        return price, hi, lo
+    except Exception as e:
+        FMP_ISSUES[("finnhub", ticker)] = f"error: {type(e).__name__}"
+        return None
+
+
+def get_quote(ticker, api_key, profile=None):
     """Returns current price, 52-week high and low"""
     data = fmp_get("quote", api_key, {"symbol": ticker})
     if data:
         q = data[0]
-        return q.get("price"), q.get("yearHigh"), q.get("yearLow")
+        if q.get("price") is not None:
+            return q.get("price"), q.get("yearHigh"), q.get("yearLow")
+    # FMP refused the quote (usually HTTP 402 on the free plan): the profile
+    # response, which the free plan does serve, carries price and 52-week range.
+    p = profile or {}
+    if p.get("price"):
+        hi = lo = None
+        m = re.match(r"^\s*([\d.]+)\s*-\s*([\d.]+)\s*$", str(p.get("range") or ""))
+        if m:
+            lo, hi = float(m.group(1)), float(m.group(2))
+        return p.get("price"), hi, lo
+    fh = _finnhub_quote(ticker)
+    if fh:
+        return fh
     return None, None, None
 
 
@@ -430,7 +512,7 @@ def screen_ticker(ticker, fmp_key, anthropic_key, run_mode="both",
     result["sector"]   = profile.get("sector", "")
     result["industry"] = profile.get("industry", "")
 
-    price, high, low = get_quote(ticker, fmp_key)
+    price, high, low = get_quote(ticker, fmp_key, profile)
     result["current_price"]  = price
     result["week52_high"]    = high
     result["week52_low"]     = low
@@ -441,17 +523,40 @@ def screen_ticker(ticker, fmp_key, anthropic_key, run_mode="both",
     balance  = get_balance(ticker, fmp_key)
     mkt_cap  = get_market_cap(ticker, fmp_key)
 
+    def why(*pairs):
+        """Reasons a data item is missing, from every source that was tried."""
+        out = []
+        for name, key in pairs:
+            msg = FMP_ISSUES.get((key, ticker))
+            if msg:
+                out.append(f"{name}: {msg}")
+        return "; ".join(out) or "no data"
+
     gaps = []
     mc_any = mkt_cap or profile.get("marketCap") or profile.get("mktCap")
-    for label, endpoint, ok in (
-        ("price quote", "quote", price is not None),
-        ("income statement", "income-statement", bool(income)),
-        ("balance sheet", "balance-sheet-statement", bool(balance)),
-        ("market cap", "market-capitalization", bool(mc_any)),
+    for label, ok, sources in (
+        ("price quote", price is not None, (("FMP", "quote"), ("Finnhub", "finnhub"))),
+        ("income statement", bool(income),
+         (("FMP", "income-statement"), ("EDGAR", "edgar-income"))),
+        ("balance sheet", bool(balance),
+         (("FMP", "balance-sheet-statement"), ("EDGAR", "edgar-balance"))),
+        ("market cap", bool(mc_any), (("FMP", "market-capitalization"),)),
     ):
         if not ok:
-            gaps.append(f"{label} ({FMP_ISSUES.get((endpoint, ticker), 'no data')})")
+            gaps.append(f"{label} ({why(*sources)})")
     result["data_gaps"] = gaps
+
+    # where did the statements come from, and what could the filing not tell us?
+    src_notes = []
+    for d in (income, balance):
+        if (d or {}).get("_source") == "SEC EDGAR":
+            src_notes.append("statements from SEC EDGAR (period ending "
+                             f"{(income or balance or {}).get('date', '?')})")
+            break
+    for d in (income, balance):
+        for n in (d or {}).get("_notes", []):
+            if n not in src_notes:
+                src_notes.append(n)
 
     if run_mode in ("compliance", "both"):
         sector_pass, sector_reason = sector_screen(profile)
@@ -473,8 +578,10 @@ def screen_ticker(ticker, fmp_key, anthropic_key, run_mode="both",
         result["impure_income_ratio"] = ratio_res.get("impure_income_ratio")
         result["fail_reason"]         = ratio_res.get("fail_reason", "")
         if status == "NO DATA":
-            result["fail_reason"] = "No data from FMP for: " + (
+            result["fail_reason"] = "No data for: " + (
                 "; ".join(gaps) if gaps else "financial statements")
+        elif src_notes:
+            result["shariah_source"] = f"{source} - " + "; ".join(src_notes)
     else:
         ratio_res = ratio_screen(profile, income, balance, mkt_cap)
 
