@@ -407,6 +407,31 @@ def get_shariah_status(sector_pass, ratio_results, musaffa_override=None):
     return "HALAL", "all checks passed"
 
 
+def derived_metrics(profile, income, balance):
+    """P/E, EV/EBITDA, ROIC and gross margin computed from the statements, for when
+    FMP's key-metrics / ratios endpoints refuse the symbol.  ROIC is approximate
+    (operating income taxed at 21%, over equity + debt - cash)."""
+    p, inc, b = profile or {}, income or {}, balance or {}
+    mc = p.get("marketCap") or p.get("mktCap") or 0
+    ni, ebitda, op = inc.get("netIncome"), inc.get("ebitda"), inc.get("operatingIncome")
+    debt = b.get("totalDebt")
+    if debt is None:
+        debt = (b.get("shortTermDebt") or 0) + (b.get("longTermDebt") or 0)
+    cash = (b.get("cashAndCashEquivalents") or 0) + (b.get("shortTermInvestments") or 0)
+    equity = b.get("totalStockholdersEquity")
+    metrics, ratios = {}, {}
+    if mc and ni and ni > 0:
+        metrics["peRatio"] = mc / ni
+    if mc and ebitda and ebitda > 0:
+        metrics["evToEbitda"] = (mc + debt - cash) / ebitda
+    if op is not None and equity is not None and equity + debt - cash > 0:
+        metrics["roic"] = op * 0.79 / (equity + debt - cash)
+    gp, rev = inc.get("grossProfit"), inc.get("revenue")
+    if gp is not None and rev:
+        ratios["grossProfitMargin"] = gp / rev
+    return (metrics or None), (ratios or None)
+
+
 # ── Layer 3 — Claude Damodaran valuation ──────────────────────────────────────
 
 def run_claude_valuation(anthropic_key, ticker, profile, income, balance,
@@ -421,7 +446,7 @@ def run_claude_valuation(anthropic_key, ticker, profile, income, balance,
 
     def mm(v):
         try:
-            return round(float(v) / 1_000_000, 1) if v else None
+            return round(float(v) / 1_000_000, 1) if v is not None else None
         except Exception:
             return None
 
@@ -436,6 +461,11 @@ def run_claude_valuation(anthropic_key, ticker, profile, income, balance,
     long_debt  = b.get("longTermDebt") or 0
     total_debt = short_debt + long_debt or b.get("totalDebt") or 0
 
+    mc = p.get("mktCap") or p.get("marketCap")
+    shares = p.get("sharesOutstanding")
+    if not shares and mc and current_price:
+        shares = float(mc) / float(current_price)      # market cap / price
+
     payload = {
         "ticker": ticker,
         "company": p.get("companyName"),
@@ -449,10 +479,13 @@ def run_claude_valuation(anthropic_key, ticker, profile, income, balance,
         "revenue_mm": mm(inc.get("revenue")),
         "ebitda_mm": mm(inc.get("ebitda")),
         "net_income_mm": mm(inc.get("netIncome")),
+        "operating_income_mm": mm(inc.get("operatingIncome")),
+        "total_equity_mm": mm(b.get("totalStockholdersEquity")),
+        "short_term_investments_mm": mm(b.get("shortTermInvestments")),
         "free_cash_flow_mm": mm(cf.get("freeCashFlow")),
         "total_debt_mm": mm(total_debt),
         "cash_mm": mm(b.get("cashAndCashEquivalents")),
-        "shares_outstanding_mm": mm(p.get("sharesOutstanding")),
+        "shares_outstanding_mm": mm(shares),
         "pe_ratio": safe(m.get("peRatio") or ra.get("priceEarningsRatio"), 1),
         "ev_ebitda": safe(m.get("evToEbitda") or m.get("enterpriseValueOverEBITDA"), 1),
         "roic": safe(m.get("roic"), 4),
@@ -594,6 +627,9 @@ def screen_ticker(ticker, fmp_key, anthropic_key, run_mode="both",
         cashflow = get_cashflow(ticker, fmp_key)
         metrics  = get_metrics(ticker, fmp_key)
         ratios   = get_ratios(ticker, fmp_key)
+        d_metrics, d_ratios = derived_metrics(profile, income, balance)
+        metrics  = metrics or d_metrics
+        ratios   = ratios or d_ratios
         impure   = result.get("impure_income_ratio") or \
                    ratio_res.get("impure_income_ratio") or 0
 
@@ -615,6 +651,9 @@ def screen_ticker(ticker, fmp_key, anthropic_key, run_mode="both",
             result["verdict"]             = val.get("final_verdict", "—")
             result["rationale"]           = val.get("verdict_rationale", "")
             result["purification_pct"]    = val.get("purification_pct")
+            if result["intrinsic_value"] is None:
+                result["verdict"] = "N/A"
+                result["rationale"] = result["rationale"] or "Valuation incomplete: missing inputs."
 
     time.sleep(0.35)
     return result

@@ -34,6 +34,8 @@ REVENUE = ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
            "SalesRevenueGoodsNet", "SalesRevenueServicesNet", "RevenuesNetOfInterestExpense"]
 NET_INCOME = ["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic"]
 OP_INCOME = ["OperatingIncomeLoss"]
+GROSS_PROFIT = ["GrossProfit"]
+COST_OF_REVENUE = ["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold"]
 DEPRECIATION = ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
                 "DepreciationAmortizationAndAccretionNet", "DepreciationAmortizationAndOther"]
 # Gross interest income only.  "InterestAndOtherIncome" is deliberately left out:
@@ -213,6 +215,10 @@ def _build_income(facts):
     net = _at(_annual_facts, facts, NET_INCOME, end)[1]
     op = _at(_annual_facts, facts, OP_INCOME, end)[1]
     da = _at(_annual_facts, facts, DEPRECIATION, end)[1]
+    gross = _at(_annual_facts, facts, GROSS_PROFIT, end)[1]
+    if gross is None and rev is not None:
+        cost = _at(_annual_facts, facts, COST_OF_REVENUE, end)[1]
+        gross = (rev - cost) if cost is not None else None
     ii_c, ii = _at(_annual_facts, facts, INTEREST_INCOME, end)
     if ii is None:
         _, net_ii = _at(_annual_facts, facts, INTEREST_NET, end)
@@ -227,6 +233,7 @@ def _build_income(facts):
         "revenue": rev,
         "netIncome": net,
         "operatingIncome": op,
+        "grossProfit": gross,
         "ebitda": (op + da) if (op is not None and da is not None) else None,
         "interestIncome": ii,
         "_source": "SEC EDGAR",
