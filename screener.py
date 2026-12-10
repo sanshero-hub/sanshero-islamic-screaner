@@ -11,6 +11,10 @@ try:
     import edgar          # free SEC EDGAR fallback (edgar.py in the same folder)
 except Exception:
     edgar = None
+try:
+    import universe       # sector -> ticker list (universe.py in the same folder)
+except Exception:
+    universe = None
 
 FMP_BASE = "https://financialmodelingprep.com/stable"
 
@@ -58,6 +62,25 @@ SECTOR_TICKERS = {
     ],
 }
 
+def sector_universe(sector, api_key=None, source="us", min_cap=None, limit=None):
+    """Tickers to screen for a sector, pulled by sector instead of typed in.
+
+    source  "us"    (every NASDAQ / NYSE / AMEX stock in the sector, free; use min_cap/limit)
+            "fmp"   (every US-listed company FMP files under the sector; use min_cap/limit)
+            "sp500" (S&P 500 members of the sector, free, ~20-85 per sector)
+            "list"  (the hand-typed SECTOR_TICKERS list above)
+    -> {"tickers": [...], "source": str, "available": int, "notes": [str]}
+    Falls back to SECTOR_TICKERS (and says so in "notes") if no source works.
+    """
+    fallback = SECTOR_TICKERS.get(sector, [])
+    if universe is None:
+        tickers = fallback[:int(limit)] if limit else list(fallback)
+        return {"tickers": tickers, "source": "built-in list", "available": len(fallback),
+                "notes": ["universe.py is missing from the repo; using the built-in list"]}
+    return universe.get_sector_universe(sector, api_key, source=source, min_cap=min_cap,
+                                        limit=limit, fallback=fallback)
+
+
 ALWAYS_EXCLUDED_INDUSTRIES = {
     "Banks","Diversified Banks","Regional Banks","Investment Banking & Brokerage",
     "Insurance","Life & Health Insurance","Property & Casualty Insurance",
@@ -100,7 +123,9 @@ Required JSON structure:
 The input data is live from the market data provider and is authoritative. Your own
 training data may be out of date: companies can IPO, be spun off or relist after it.
 Never say a company was acquired, delisted or no longer trades when the input shows a
-current price. If key inputs are missing, set intrinsic_value_per_share and
+current price. When financials_basis is present it states the period the income-statement
+figures cover (trailing twelve months or a fiscal year): use those figures as the current
+run-rate and do not describe them as older than they are. If key inputs are missing, set intrinsic_value_per_share and
 margin_of_safety_pct to null, set final_verdict to 'HOLD', and name the missing data in
 verdict_rationale.
 
@@ -374,7 +399,8 @@ def ratio_screen(profile, income, balance, mkt_cap=0):
 
     # ── Ratio 3: Non-permissible income / Total Revenue < 5% ──
     inc = income or {}
-    revenue = inc.get("revenue") or 0
+    # when interest income is only available for a fiscal year, divide by that year's revenue
+    revenue = inc.get("interestIncomeRevenueBase") or inc.get("revenue") or 0
     # interestIncome = interest earned (not interest expense)
     # FMP may call it interestIncome or nonInterestIncome depending on company type
     interest_inc = abs(inc.get("interestIncome") or 0)
@@ -492,6 +518,10 @@ def run_claude_valuation(anthropic_key, ticker, profile, income, balance,
         "gross_margin": safe(ra.get("grossProfitMargin"), 4),
         "impure_income_ratio_pct": round((impure_ratio or 0) * 100, 2),
     }
+    if inc.get("_basis"):
+        payload["financials_basis"] = inc["_basis"]
+        if cf.get("_basis") and cf["_basis"] != inc["_basis"]:
+            payload["cash_flow_basis"] = cf["_basis"]
 
     if sector_benchmarks:
         payload["sector_benchmarks"] = sector_benchmarks
@@ -519,7 +549,15 @@ def run_claude_valuation(anthropic_key, ticker, profile, income, balance,
 
 def screen_ticker(ticker, fmp_key, anthropic_key, run_mode="both",
                   musaffa_data=None, sector_benchmarks=None,
-                  damodaran_context=None):
+                  damodaran_context=None, value_scope="compliant"):
+    """Screen one ticker.
+
+    value_scope  "compliant" (default): in run_mode "both" the valuation (extra FMP calls
+                 plus one Claude call) runs only for HALAL and PURIFY stocks.  HARAM and
+                 NO DATA stocks get verdict "N/A" and the reason, which saves credits.
+                 "all": value every stock, whatever its status (e.g. for a single search).
+                 run_mode "valuation" never screens, so it always values.
+    """
 
     result = {
         "ticker": ticker, "company": ticker,
@@ -583,8 +621,12 @@ def screen_ticker(ticker, fmp_key, anthropic_key, run_mode="both",
     src_notes = []
     for d in (income, balance):
         if (d or {}).get("_source") == "SEC EDGAR":
-            src_notes.append("statements from SEC EDGAR (period ending "
-                             f"{(income or balance or {}).get('date', '?')})")
+            parts = []
+            if (income or {}).get("_source") == "SEC EDGAR":
+                parts.append((income or {}).get("_basis") or f"period ending {income.get('date', '?')}")
+            if (balance or {}).get("_source") == "SEC EDGAR":
+                parts.append(f"balance sheet {balance.get('date', '?')}")
+            src_notes.append("statements from SEC EDGAR (" + "; ".join(parts) + ")")
             break
     for d in (income, balance):
         for n in (d or {}).get("_notes", []):
@@ -619,11 +661,27 @@ def screen_ticker(ticker, fmp_key, anthropic_key, run_mode="both",
         ratio_res = ratio_screen(profile, income, balance, mkt_cap)
 
     can_value = price is not None and bool(income)
-    if run_mode in ("valuation", "both") and anthropic_key and not can_value:
+    status_now = result["shariah_status"]
+    scope_skip = (run_mode == "both" and value_scope != "all"
+                  and status_now not in ("HALAL", "PURIFY"))
+    result["valuation_skipped"] = False
+    if run_mode in ("valuation", "both") and anthropic_key and scope_skip:
+        # not valued: saves the extra FMP calls and the Claude call
+        detail = (result.get("fail_reason") or "").strip()
+        if status_now == "HARAM":
+            why_skip = "not Shariah-compliant (HARAM)"
+        elif status_now == "NO DATA":
+            why_skip = "compliance could not be determined (NO DATA)"
+        else:
+            why_skip = f"compliance status is {status_now}"
+        result["verdict"]   = "N/A"
+        result["rationale"] = f"Valuation skipped: {why_skip}." + (f" {detail}" if detail else "")
+        result["valuation_skipped"] = True
+    elif run_mode in ("valuation", "both") and anthropic_key and not can_value:
         result["verdict"]   = "N/A"
         result["rationale"] = "Valuation skipped: FMP returned no price or income data."
 
-    if run_mode in ("valuation", "both") and anthropic_key and can_value:
+    if run_mode in ("valuation", "both") and anthropic_key and can_value and not scope_skip:
         cashflow = get_cashflow(ticker, fmp_key)
         metrics  = get_metrics(ticker, fmp_key)
         ratios   = get_ratios(ticker, fmp_key)

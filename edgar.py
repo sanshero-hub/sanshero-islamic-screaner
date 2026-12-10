@@ -12,9 +12,13 @@ Everything returned uses the same field names screener.py already reads from
 FMP (revenue, interestIncome, longTermDebt, cashAndCashEquivalents, ...), so the
 AAOIFI ratio screen and the valuation prompt need no changes.
 
-Basis: income-statement items come from the latest fiscal year (10-K).  Balance
-sheet items come from the filing in BALANCE_FORMS at the latest balance-sheet
-date.  Values are US-GAAP XBRL facts without dimensions, in dollars.
+Basis (USE_TTM = True, the default): income-statement and cash-flow items are
+TRAILING TWELVE MONTHS = last fiscal year (10-K) + this year's year-to-date (latest
+10-Q) - the same year-to-date period a year earlier.  The balance sheet comes from
+the newest 10-K or 10-Q.  If the quarterly pieces needed for a figure are missing,
+the code falls back to the last fiscal year and says so in `_basis` / `_notes`; it
+never mixes bases silently.  With USE_TTM = False everything is fiscal-year / 10-K
+only.  Values are US-GAAP XBRL facts without dimensions, in dollars.
 """
 
 import os, time, datetime as dt
@@ -23,7 +27,8 @@ import requests
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SEC_FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 
-BALANCE_FORMS = ("10-K",)   # add "10-Q" to use the most recent quarter's balance sheet
+USE_TTM = True              # False = fiscal-year (10-K) figures only, as before
+BALANCE_FORMS = ("10-K", "10-Q")   # filings the balance sheet may come from (10-K only when USE_TTM is off)
 MAX_AGE_DAYS = 550          # a latest annual report older than this counts as "no data"
 CACHE_TTL = 3600
 CACHE_MAX = 12
@@ -156,12 +161,23 @@ def _annual_facts(facts, concept):
             continue
 
 
+def _qfacts(facts, concept):
+    """Yield (start, end, filed, value) for duration facts reported in a 10-Q."""
+    for f in _usd(facts, concept):
+        if not str(f.get("form", "")).startswith("10-Q"):
+            continue
+        if "start" not in f or "end" not in f or f.get("val") is None:
+            continue
+        yield f["start"], f["end"], f.get("filed", ""), f["val"]
+
+
 def _instant_facts(facts, concept):
     """Yield (end, filed, value) for point-in-time facts from the allowed forms."""
+    forms = tuple(BALANCE_FORMS) if USE_TTM else ("10-K",)
     for f in _usd(facts, concept):
         if "start" in f or "end" not in f or f.get("val") is None:
             continue
-        if not str(f.get("form", "")).startswith(tuple(BALANCE_FORMS)):
+        if not str(f.get("form", "")).startswith(forms):
             continue
         yield f["end"], f.get("filed", ""), f["val"]
 
@@ -199,6 +215,85 @@ def _sum_at(gen_fn, facts, concepts, end):
     return sum(vals) if vals else None
 
 
+# ── Trailing twelve months ────────────────────────────────────────────────────
+# 10-Q income and cash-flow facts are year-to-date: Q1 = 3 months, Q2 = 6, Q3 = 9.
+# TTM = last fiscal year + current year-to-date - the same year-to-date a year ago.
+
+def _latest_ytd(facts, concepts, fy_end):
+    """Newest year-to-date period in a 10-Q that starts right after the last fiscal
+    year end.  -> (start, end) or None"""
+    best = None
+    for rank, c in enumerate(concepts):
+        for start, end, filed, _ in _qfacts(facts, c):
+            try:
+                gap, dur, after = _days(fy_end, start), _days(start, end), _days(fy_end, end)
+            except Exception:
+                continue
+            if not (0 <= gap <= 10 and 60 <= dur <= 290 and after > 0):
+                continue
+            key = (end, -rank, filed)
+            if best is None or key > best[0]:
+                best = (key, start, end)
+    return (best[1], best[2]) if best else None
+
+
+def _ytd_at(facts, concepts, ytd):
+    """Value for exactly this year-to-date period (first concept that has it)."""
+    s, e = ytd
+    for c in concepts:
+        best = None
+        for fs, fe, filed, val in _qfacts(facts, c):
+            if fs == s and fe == e and (best is None or filed >= best[0]):
+                best = (filed, val)
+        if best:
+            return best[1]
+    return None
+
+
+def _prior_ytd_at(facts, concepts, ytd):
+    """Value for the same year-to-date period one year earlier, as reported in a 10-Q
+    (the comparative column).  The latest filing wins, so restatements are respected."""
+    s, e = ytd
+    try:
+        dur = _days(s, e)
+    except Exception:
+        return None
+    for c in concepts:
+        best = None
+        for fs, fe, filed, val in _qfacts(facts, c):
+            try:
+                if (abs(_days(fs, s) - 364) <= 10 and abs(_days(fe, e) - 364) <= 10
+                        and abs(_days(fs, fe) - dur) <= 10):
+                    if best is None or filed >= best[0]:
+                        best = (filed, val)
+            except Exception:
+                continue
+        if best:
+            return best[1]
+    return None
+
+
+def _ttm(facts, concepts, fy_end, ytd):
+    """-> (value, ok).
+    ok=True : value is the TTM figure (or the fiscal-year figure when ytd is None),
+              or None because the concept is simply not tagged.
+    ok=False: quarterly pieces are incomplete; value is the fiscal-year figure (or None)
+              and must not be presented as TTM."""
+    if not ytd:
+        return _at(_annual_facts, facts, concepts, fy_end)[1], True
+    # prefer one concept for all three pieces; then allow a tag change between filings
+    for cs in [[c] for c in concepts] + [list(concepts)]:
+        fy = _at(_annual_facts, facts, cs, fy_end)[1]
+        cur = _ytd_at(facts, cs, ytd)
+        prior = _prior_ytd_at(facts, cs, ytd)
+        if fy is not None and cur is not None and prior is not None:
+            return fy + cur - prior, True
+    fy = _at(_annual_facts, facts, concepts, fy_end)[1]
+    if fy is None and _ytd_at(facts, concepts, ytd) is None and _prior_ytd_at(facts, concepts, ytd) is None:
+        return None, True
+    return fy, False
+
+
 # ── Statement builders ────────────────────────────────────────────────────────
 
 def _build_income(facts):
@@ -206,36 +301,85 @@ def _build_income(facts):
     ref = _latest(_annual_facts, facts, REVENUE) or _latest(_annual_facts, facts, NET_INCOME)
     if not ref:
         return None, "no annual revenue or net income facts in the 10-K filings"
-    end = ref[0]
-    if (dt.date.today() - dt.date.fromisoformat(end)).days > MAX_AGE_DAYS:
-        return None, f"latest annual report is stale (fiscal year ended {end})"
+    fy_end = ref[0]
+    if (dt.date.today() - dt.date.fromisoformat(fy_end)).days > MAX_AGE_DAYS:
+        return None, f"latest annual report is stale (fiscal year ended {fy_end})"
 
     notes = []
-    rev = _at(_annual_facts, facts, REVENUE, end)[1]
-    net = _at(_annual_facts, facts, NET_INCOME, end)[1]
-    op = _at(_annual_facts, facts, OP_INCOME, end)[1]
-    da = _at(_annual_facts, facts, DEPRECIATION, end)[1]
-    gross = _at(_annual_facts, facts, GROSS_PROFIT, end)[1]
+
+    # Decide the basis once, from revenue (net income if the company reports no revenue),
+    # so every figure on the page is on the same footing.
+    ytd = None
+    if USE_TTM:
+        anchor = REVENUE if _at(_annual_facts, facts, REVENUE, fy_end)[1] is not None else NET_INCOME
+        ytd = _latest_ytd(facts, anchor, fy_end)
+        if ytd and not _ttm(facts, anchor, fy_end, ytd)[1]:
+            notes.append(f"quarterly figures through {ytd[1]} incomplete for a trailing-twelve-month "
+                         f"basis; used fiscal year ended {fy_end}")
+            ytd = None
+
+    lacking = []
+
+    def get(name, concepts):
+        v, ok = _ttm(facts, concepts, fy_end, ytd)
+        if not ok:
+            lacking.append(name)
+            return None
+        return v
+
+    rev = get("revenue", REVENUE)
+    net = get("net income", NET_INCOME)
+    op = get("operating income", OP_INCOME)
+    da = get("depreciation", DEPRECIATION)
+    gross = get("gross profit", GROSS_PROFIT)
     if gross is None and rev is not None:
-        cost = _at(_annual_facts, facts, COST_OF_REVENUE, end)[1]
-        gross = (rev - cost) if cost is not None else None
-    ii_c, ii = _at(_annual_facts, facts, INTEREST_INCOME, end)
+        cost, ok = _ttm(facts, COST_OF_REVENUE, fy_end, ytd)
+        if cost is not None and ok:
+            gross = rev - cost
+        elif not ok:
+            lacking.append("cost of revenue")
+
+    # Interest income: TTM if the quarters are tagged; otherwise the fiscal-year figure,
+    # compared against fiscal-year revenue so the 5% test is not apples to oranges.
+    def interest(concepts):
+        for c in concepts:
+            v, ok = _ttm(facts, [c], fy_end, ytd)
+            if v is not None and ok:
+                return v, False
+        if ytd:
+            v = _at(_annual_facts, facts, concepts, fy_end)[1]
+            if v is not None:
+                return v, True
+        return None, False
+
+    ii, ii_fy = interest(INTEREST_INCOME)
     if ii is None:
-        _, net_ii = _at(_annual_facts, facts, INTEREST_NET, end)
+        net_ii, net_fy = interest(INTEREST_NET)
         if net_ii is not None and net_ii > 0:
-            ii = net_ii
+            ii, ii_fy = net_ii, net_fy
             notes.append("interest income is net of interest expense (gross not tagged)")
     if ii is None:
         notes.append("interest income not tagged in the filing (assumed 0 - verify)")
+    ii_base = None
+    if ii is not None and ii_fy:
+        ii_base = _at(_annual_facts, facts, REVENUE, fy_end)[1]
+        notes.append(f"interest income is for the fiscal year ended {fy_end} (quarterly figure not "
+                     "tagged); the impure-income ratio uses that year's revenue")
+    if lacking:
+        notes.append("not available on a trailing-twelve-month basis (left blank): " + ", ".join(lacking))
 
     return {
-        "date": end,
+        "date": ytd[1] if ytd else fy_end,
         "revenue": rev,
         "netIncome": net,
         "operatingIncome": op,
         "grossProfit": gross,
         "ebitda": (op + da) if (op is not None and da is not None) else None,
         "interestIncome": ii,
+        "interestIncomeRevenueBase": ii_base,
+        "_basis": f"TTM to {ytd[1]}" if ytd else f"fiscal year ending {fy_end}",
+        "_fy_end": fy_end,
+        "_ytd": ytd,
         "_source": "SEC EDGAR",
         "_notes": notes,
     }, None
@@ -302,20 +446,40 @@ def _build_balance(facts):
     }, None
 
 
-def _build_cashflow(facts, income_end):
-    if not income_end:
+def _build_cashflow(facts, income):
+    """Cash flow on the same basis as the income statement (TTM or fiscal year)."""
+    if not income:
         return None, "no fiscal year found"
-    op = _at(_annual_facts, facts, OP_CASH_FLOW, income_end)[1]
-    capex = _at(_annual_facts, facts, CAPEX, income_end)[1]
+    fy_end = income.get("_fy_end") or income.get("date")
+    ytd = income.get("_ytd")
+    notes = []
+
+    op, op_ok = _ttm(facts, OP_CASH_FLOW, fy_end, ytd)
+    capex, capex_ok = _ttm(facts, CAPEX, fy_end, ytd)
+    if ytd and not op_ok:
+        # no usable quarterly cash flow: use the last fiscal year for both figures
+        ytd = None
+        op, _ = _ttm(facts, OP_CASH_FLOW, fy_end, None)
+        capex, capex_ok = _ttm(facts, CAPEX, fy_end, None)
+        notes.append(f"cash flow is for the fiscal year ended {fy_end} (quarterly cash flow not "
+                     "available for a trailing-twelve-month figure)")
+    elif ytd and not capex_ok:
+        capex = None
+        notes.append("capital expenditure not available on a trailing-twelve-month basis "
+                     "(free cash flow shown before capex)")
     if op is None:
         return None, "operating cash flow not tagged in the 10-K"
+    if capex is None and not notes:
+        notes.append("capital expenditure not tagged (free cash flow shown before capex)")
+
     return {
-        "date": income_end,
+        "date": ytd[1] if ytd else fy_end,
         "operatingCashFlow": op,
         "capitalExpenditure": -abs(capex) if capex is not None else None,
         "freeCashFlow": op - abs(capex) if capex is not None else op,
+        "_basis": f"TTM to {ytd[1]}" if ytd else f"fiscal year ending {fy_end}",
         "_source": "SEC EDGAR",
-        "_notes": [],
+        "_notes": notes,
     }, None
 
 
@@ -359,8 +523,7 @@ def get_statements(ticker):
     bundle["balance"], issue = _build_balance(facts)
     if issue:
         bundle["issues"]["balance"] = issue
-    bundle["cashflow"], issue = _build_cashflow(
-        facts, (bundle["income"] or {}).get("date"))
+    bundle["cashflow"], issue = _build_cashflow(facts, bundle["income"])
     if issue:
         bundle["issues"]["cashflow"] = issue
 
