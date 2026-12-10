@@ -16,6 +16,7 @@ from drive         import (get_drive_service, ensure_folder_structure,
                            list_files_in_folder)
 from pdf_reader    import (parse_musaffa_pdf, extract_damodaran_context,
                            load_damodaran_sector_benchmarks)
+from watchlist     import parse_watchlist, parse_ticker_text
 
 st.set_page_config(
     page_title="Islamic Stock Screener",
@@ -223,6 +224,16 @@ def render_sidebar():
     return page
 
 
+def _tickers_from_drive_file(svc, wl_file):
+    """Tickers in a watchlist stored on Drive: a plain list, or a broker export (CSV / Excel)."""
+    raw = download_file_bytes(svc, wl_file["id"])
+    try:
+        return parse_watchlist(raw, wl_file.get("name", "watchlist.csv"))["tickers"]
+    except ValueError:
+        text = raw.decode("utf-8", errors="ignore")
+        return [t.strip().upper() for t in text.replace(",", "\n").splitlines() if t.strip()]
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # PAGES
 # ══════════════════════════════════════════════════════════════════════════════
@@ -303,9 +314,9 @@ def _render_results_table(results, key_suffix="main"):
     with fc1:
         search = st.text_input("🔍 Search ticker or company", key=f"search_{key_suffix}", placeholder="e.g. AAPL, Apple")
     with fc2:
-        sh_filter = st.selectbox("Shariah", ["All","HALAL","PURIFY","HARAM"], key=f"sh_{key_suffix}")
+        sh_filter = st.selectbox("Shariah", ["All","HALAL","PURIFY","HARAM","NO DATA"], key=f"sh_{key_suffix}")
     with fc3:
-        vd_filter = st.selectbox("Verdict",  ["All","BUY","HOLD","AVOID"], key=f"vd_{key_suffix}")
+        vd_filter = st.selectbox("Verdict",  ["All","BUY","HOLD","AVOID","N/A"], key=f"vd_{key_suffix}")
     with fc4:
         sc_filter = st.selectbox("Sector", ["All"] + sorted(set(r.get("sector","") for r in results if r.get("sector"))), key=f"sc_{key_suffix}")
 
@@ -328,7 +339,7 @@ def _render_results_table(results, key_suffix="main"):
         else:
             m = {"BUY":"buy","HOLD":"hold","AVOID":"avoid"}
         cls = m.get(status, "")
-        icons = {"HALAL":"✅","PURIFY":"🔶","HARAM":"❌","BUY":"📈","HOLD":"⏸","AVOID":"🚫"}
+        icons = {"HALAL":"✅","PURIFY":"🔶","HARAM":"❌","NO DATA":"⚠️","BUY":"📈","HOLD":"⏸","AVOID":"🚫","N/A":"➖"}
         return f"{icons.get(status,'')} {status}"
 
     def fmt_pct(v):
@@ -405,6 +416,10 @@ def page_ticker_search():
         run_search = st.button("▶ Analyze", use_container_width=True, type="primary")
 
     mode_map = {"Both": "both", "Compliance Only": "compliance", "Valuation Only": "valuation"}
+    only_compliant = st.checkbox(
+        "Value only if HALAL or PURIFY", value=True, key="search_only_compliant",
+        help="When on, a stock that fails the Shariah screen (HARAM) or has no data is not valued. "
+             "Untick to value it anyway. Applies to the 'Both' mode.")
 
     if run_search and ticker_input:
         fmp_key = get_fmp_key()
@@ -421,6 +436,7 @@ def page_ticker_search():
                 musaffa_data=st.session_state.get("musaffa_data", {}),
                 sector_benchmarks=st.session_state.get("sector_benchmarks", {}),
                 damodaran_context=st.session_state.get("damodaran_context"),
+                value_scope="compliant" if only_compliant else "all",
             )
 
         _render_single_result(result, mode_map[mode])
@@ -437,8 +453,8 @@ def _render_single_result(r, run_mode):
     status  = r.get("shariah_status","—")
     verdict = r.get("verdict","—")
 
-    status_icons  = {"HALAL":"✅","PURIFY":"🔶","HARAM":"❌"}
-    verdict_icons = {"BUY":"📈","HOLD":"⏸","AVOID":"🚫"}
+    status_icons  = {"HALAL":"✅","PURIFY":"🔶","HARAM":"❌","NO DATA":"⚠️"}
+    verdict_icons = {"BUY":"📈","HOLD":"⏸","AVOID":"🚫","N/A":"➖"}
 
     st.markdown(f"""
     ### {r.get('ticker')} — {r.get('company','')}
@@ -493,21 +509,25 @@ def _render_single_result(r, run_mode):
 
     if run_mode in ("valuation","both"):
         st.markdown("#### Damodaran Valuation")
-        vc1, vc2, vc3, vc4 = st.columns(4)
-        with vc1:
-            v = r.get("wacc")
-            st.metric("WACC", f"{v:.1f}%" if v else "—")
-        with vc2:
-            v = r.get("terminal_growth")
-            st.metric("Terminal Growth", f"{v:.1f}%" if v else "—")
-        with vc3:
-            pe  = r.get("pe_company"); pes = r.get("pe_sector")
-            st.metric("P/E", f"{pe:.1f}x" if pe else "—",
-                      delta=f"Sector: {pes:.1f}x" if pes else None)
-        with vc4:
-            ev  = r.get("ev_ebitda_company"); evs = r.get("ev_ebitda_sector")
-            st.metric("EV/EBITDA", f"{ev:.1f}x" if ev else "—",
-                      delta=f"Sector: {evs:.1f}x" if evs else None)
+        if r.get("valuation_skipped"):
+            st.info("Valuation not run: this stock is not HALAL or PURIFY. "
+                    "Untick 'Value only if HALAL or PURIFY' above to value it anyway.")
+        else:
+            vc1, vc2, vc3, vc4 = st.columns(4)
+            with vc1:
+                v = r.get("wacc")
+                st.metric("WACC", f"{v:.1f}%" if v else "—")
+            with vc2:
+                v = r.get("terminal_growth")
+                st.metric("Terminal Growth", f"{v:.1f}%" if v else "—")
+            with vc3:
+                pe  = r.get("pe_company"); pes = r.get("pe_sector")
+                st.metric("P/E", f"{pe:.1f}x" if pe else "—",
+                          delta=f"Sector: {pes:.1f}x" if pes else None)
+            with vc4:
+                ev  = r.get("ev_ebitda_company"); evs = r.get("ev_ebitda_sector")
+                st.metric("EV/EBITDA", f"{ev:.1f}x" if ev else "—",
+                          delta=f"Sector: {evs:.1f}x" if evs else None)
 
     with st.expander("Add to watchlist"):
         if st.button(f"Save {r.get('ticker')} to watchlist"):
@@ -594,7 +614,7 @@ def page_data_files():
             st.rerun()
 
     with tab3:
-        st.markdown("Upload a CSV of tickers (one per line) or paste them below.")
+        st.markdown("Upload a ticker list or a broker screener export (CSV or Excel), or paste tickers below.")
 
         watchlists = get_watchlist_files(svc, fids)
         if watchlists:
@@ -604,15 +624,16 @@ def page_data_files():
                     st.markdown(f"📋 **{w['name']}**")
                 with col2:
                     if st.button("View", key=f"view_{w['id']}"):
-                        content = download_file_bytes(svc, w["id"]).decode("utf-8", errors="ignore")
-                        tickers = [t.strip().upper() for t in content.splitlines() if t.strip()]
+                        tickers = _tickers_from_drive_file(svc, w)
                         st.write(f"{len(tickers)} tickers: {', '.join(tickers[:20])}{'...' if len(tickers)>20 else ''}")
 
         col1, col2 = st.columns(2)
         with col1:
-            up_wl = st.file_uploader("Upload watchlist CSV", type=["csv"], key="up_watchlist")
+            up_wl = st.file_uploader("Upload watchlist or broker export", type=["csv","xlsx","xls","txt","tsv"],
+                                     key="up_watchlist")
             if up_wl:
-                upload_to_folder(svc, fids, "watchlists", up_wl.name, up_wl.read(), "text/csv")
+                upload_to_folder(svc, fids, "watchlists", up_wl.name, up_wl.read(),
+                                 up_wl.type or "application/octet-stream")
                 st.success("Watchlist uploaded to Drive.")
                 st.rerun()
         with col2:
@@ -671,12 +692,72 @@ def page_new_run():
 
     with col_left:
         st.markdown("#### Input source")
-        input_source = st.radio("Source", ["Screen by sector", "Use custom watchlist"],
-                                horizontal=True, label_visibility="collapsed")
+        UPLOAD_OPT = "Upload broker screener file"
+        WATCH_OPT  = "Saved watchlist / paste tickers"
+        SECTOR_OPT = "Built-in sector lists"
+        input_source = st.radio("Source", [UPLOAD_OPT, WATCH_OPT, SECTOR_OPT],
+                                label_visibility="collapsed")
 
         selected_tickers = []
+        source_label = None
 
-        if input_source == "Screen by sector":
+        if input_source == UPLOAD_OPT:
+            st.caption("Build your list in your broker's stock screener (Schwab, Fidelity, Interactive "
+                       "Brokers, ...), export it as CSV or Excel and upload it here. The app checks "
+                       "Shariah compliance for every stock and values the compliant ones.")
+            up_file = st.file_uploader("Broker screener export", type=["csv", "xlsx", "xls", "txt", "tsv"],
+                                       key="run_upload")
+            o1, o2 = st.columns(2)
+            with o1:
+                skip_foreign = st.checkbox(
+                    "Skip likely foreign OTC/ADR symbols", value=True, key="run_skip_foreign",
+                    help="Five letters ending in F or Y, such as CAJPY. They file no US annual report, "
+                         "so there is nothing to screen.")
+            with o2:
+                skip_nodata = st.checkbox(
+                    "Skip rows with no data in the file", value=True, key="run_skip_nodata",
+                    help="Rows where your broker shows -- in every data column.")
+
+            if up_file is not None:
+                parsed = None
+                try:
+                    parsed = parse_watchlist(up_file.getvalue(), up_file.name,
+                                             skip_foreign=skip_foreign, skip_nodata=skip_nodata)
+                except ValueError as e:
+                    st.error(str(e))
+                if parsed:
+                    rows = parsed["rows"]
+                    if parsed["sectors"]:
+                        chosen = st.multiselect("Sectors in this file", sorted(parsed["sectors"]),
+                                                default=sorted(parsed["sectors"]),
+                                                key=f"run_sectors_{up_file.name}")
+                        rows = [r for r in rows if not r["sector"] or r["sector"] in chosen]
+                    tickers_up = [r["symbol"] for r in rows]
+                    for msg in parsed["warnings"]:
+                        if "reference only" not in msg:
+                            st.caption("ℹ️ " + msg)
+                    if tickers_up:
+                        limit_n = st.number_input("Screen at most this many (in file order)",
+                                                  min_value=1, max_value=len(tickers_up),
+                                                  value=len(tickers_up), step=1,
+                                                  key=f"run_limit_{len(tickers_up)}")
+                        selected_tickers = tickers_up[:int(limit_n)]
+                        source_label = f"broker file: {up_file.name}"
+                        st.success(f"{len(selected_tickers)} tickers ready: "
+                                   f"{', '.join(selected_tickers[:12])}{' ...' if len(selected_tickers) > 12 else ''}")
+                        svc_u  = st.session_state.get("drive_service")
+                        fids_u = st.session_state.get("folder_ids")
+                        if svc_u and fids_u and st.button("💾 Save this cleaned list to Drive (3_Watchlists)",
+                                                          key="run_save_list"):
+                            stem = up_file.name.rsplit(".", 1)[0]
+                            upload_to_folder(svc_u, fids_u, "watchlists",
+                                             f"{stem}_{datetime.date.today()}.csv",
+                                             ("Symbol\n" + "\n".join(selected_tickers)).encode(), "text/csv")
+                            st.success("Saved to Drive.")
+                    else:
+                        st.warning("No tickers left after the filters.")
+
+        elif input_source == SECTOR_OPT:
             st.markdown("**Select sectors:**")
             sector_cols = st.columns(2)
             selected_sectors = []
@@ -694,7 +775,7 @@ def page_new_run():
                 color = "red" if over_limit else "green"
                 st.markdown(f"**{len(selected_tickers)} stocks selected · ~{fmp_calls} FMP calls**")
                 if over_limit:
-                    st.warning(f"⚠️ {fmp_calls} FMP calls exceeds free tier limit (~240/day). Upgrade to FMP Starter ($14/mo) for unlimited calls, or select fewer sectors.")
+                    st.warning(f"⚠️ {fmp_calls} FMP calls exceeds the free plan limit (~250/day). Select fewer sectors or use a paid FMP plan.")
 
         else:
             svc  = st.session_state.get("drive_service")
@@ -707,8 +788,8 @@ def page_new_run():
                     selected_wl = st.selectbox("Select watchlist", [w["name"] for w in wls])
                     wl_file = next((w for w in wls if w["name"] == selected_wl), None)
                     if wl_file:
-                        content = download_file_bytes(svc, wl_file["id"]).decode("utf-8", errors="ignore")
-                        watchlist_tickers = [t.strip().upper() for t in content.replace(",","\n").splitlines() if t.strip()]
+                        watchlist_tickers = _tickers_from_drive_file(svc, wl_file)
+                        source_label = f"watchlist: {wl_file['name']}"
                         st.caption(f"{len(watchlist_tickers)} tickers loaded: {', '.join(watchlist_tickers[:10])}{'...' if len(watchlist_tickers)>10 else ''}")
                 else:
                     st.info("No watchlists found. Upload one in Data Files → Watchlists.")
@@ -717,7 +798,10 @@ def page_new_run():
 
             paste = st.text_area("Or paste tickers here (comma or newline separated)", height=80, key="run_paste")
             if paste:
-                extra = [t.strip().upper() for t in paste.replace(",","\n").splitlines() if t.strip()]
+                try:
+                    extra = parse_ticker_text(paste)["tickers"]
+                except ValueError:
+                    extra = []
                 watchlist_tickers = list(dict.fromkeys(watchlist_tickers + extra))
 
             selected_tickers = watchlist_tickers
@@ -728,6 +812,13 @@ def page_new_run():
                             label_visibility="collapsed")
         mode_map = {"Both (recommended)": "both", "Compliance Only": "compliance", "Valuation Only": "valuation"}
         run_mode_val = mode_map[run_mode]
+
+        value_scope_val = "compliant"
+        if run_mode_val == "both":
+            only_halal = st.checkbox(
+                "Value only HALAL + PURIFY stocks", value=True, key="run_only_compliant",
+                help="Skips the valuation for HARAM and NO DATA stocks. This saves Claude and FMP calls.")
+            value_scope_val = "compliant" if only_halal else "all"
 
         st.markdown("#### Output filter")
         out_filter = st.radio("Filter", ["All stocks", "HALAL + PURIFY only", "BUY signals only", "BUY + HOLD"],
@@ -748,9 +839,12 @@ def page_new_run():
             n = len(selected_tickers)
             claude_cost = n * 0.004 if run_mode_val in ("valuation","both") else 0
             st.markdown(f"**{n} stocks**")
-            st.markdown(f"FMP calls: ~{n*6 if run_mode_val != 'compliance' else n*3}")
+            st.markdown(f"FMP calls: up to ~{n*6 if run_mode_val != 'compliance' else n*3}")
             if claude_cost > 0:
-                st.markdown(f"Claude API: ~${claude_cost:.2f}")
+                if run_mode_val == "both" and value_scope_val == "compliant":
+                    st.markdown(f"Claude API: up to ~${claude_cost:.2f} (only HALAL/PURIFY are valued)")
+                else:
+                    st.markdown(f"Claude API: ~${claude_cost:.2f}")
         else:
             st.markdown("Select stocks to see estimate")
 
@@ -762,10 +856,11 @@ def page_new_run():
                           use_container_width=True)
 
     if start and selected_tickers:
-        _run_batch(selected_tickers, run_mode_val, out_filter_val)
+        _run_batch(selected_tickers, run_mode_val, out_filter_val,
+                   value_scope=value_scope_val, source_label=source_label)
 
 
-def _run_batch(tickers, run_mode, output_filter):
+def _run_batch(tickers, run_mode, output_filter, value_scope="compliant", source_label=None):
     fmp_key = get_fmp_key()
     ant_key = get_anthropic_key()
 
@@ -780,6 +875,7 @@ def _run_batch(tickers, run_mode, output_filter):
     log_lines = []
     results   = []
     counts    = {"halal": 0, "purify": 0, "haram": 0, "buy": 0, "hold": 0, "avoid": 0}
+    no_data_n = 0
 
     musaffa_data      = st.session_state.get("musaffa_data", {})
     sector_benchmarks = st.session_state.get("sector_benchmarks", {})
@@ -796,6 +892,7 @@ def _run_batch(tickers, run_mode, output_filter):
             musaffa_data=musaffa_data,
             sector_benchmarks=sector_benchmarks,
             damodaran_context=damodaran_context,
+            value_scope=value_scope,
         )
         results.append(result)
 
@@ -807,12 +904,13 @@ def _run_batch(tickers, run_mode, output_filter):
         if status == "HALAL":   counts["halal"]  += 1
         elif status == "PURIFY":counts["purify"] += 1
         elif status == "HARAM": counts["haram"]  += 1
+        elif status == "NO DATA": no_data_n      += 1
         if verdict == "BUY":    counts["buy"]    += 1
         elif verdict == "HOLD": counts["hold"]   += 1
         elif verdict == "AVOID":counts["avoid"]  += 1
 
-        s_icon = {"HALAL":"✅","PURIFY":"🔶","HARAM":"❌"}.get(status,"•")
-        v_icon = {"BUY":"📈","HOLD":"⏸","AVOID":"🚫"}.get(verdict,"")
+        s_icon = {"HALAL":"✅","PURIFY":"🔶","HARAM":"❌","NO DATA":"⚠️"}.get(status,"•")
+        v_icon = {"BUY":"📈","HOLD":"⏸","AVOID":"🚫","N/A":"➖"}.get(verdict,"")
         log_line = f"{s_icon} **{ticker}** {result.get('company','')} — {status} → {v_icon} {verdict} · MoS: {mos_str}"
         log_lines.insert(0, log_line)
 
@@ -820,6 +918,7 @@ def _run_batch(tickers, run_mode, output_filter):
             f"✅ HALAL: **{counts['halal']}** · "
             f"🔶 PURIFY: **{counts['purify']}** · "
             f"❌ HARAM: **{counts['haram']}** · "
+            f"⚠️ NO DATA: **{no_data_n}** · "
             f"📈 BUY: **{counts['buy']}** · "
             f"⏸ HOLD: **{counts['hold']}**"
         )
@@ -828,12 +927,19 @@ def _run_batch(tickers, run_mode, output_filter):
             st.markdown("\n\n".join(log_lines[:15]))
 
     progress_bar.progress(1.0)
-    status_text.success(f"✅ Complete — {len(results)} stocks processed")
+    valued_n  = sum(1 for r in results if r.get("intrinsic_value") is not None)
+    skipped_n = sum(1 for r in results if r.get("valuation_skipped"))
+    summary   = f"✅ Complete — {len(results)} stocks processed"
+    if run_mode in ("both", "valuation"):
+        summary += f" · {valued_n} valued"
+        if skipped_n:
+            summary += f" · {skipped_n} not valued (not HALAL/PURIFY)"
+    status_text.success(summary)
 
     run_config = {
         "run_date":      str(datetime.date.today()),
         "run_mode":      run_mode,
-        "sectors":       "custom watchlist" if len(tickers) < 20 else "multiple sectors",
+        "sectors":       source_label or ("custom watchlist" if len(tickers) < 20 else "multiple sectors"),
         "output_filter": output_filter,
         "total":         len(results),
         **counts,

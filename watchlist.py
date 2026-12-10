@@ -20,6 +20,10 @@ values, "--" for missing values, prices like "$1,234.50", market caps like "3.5T
 per-line file with no header at all.  Symbols that are not ordinary common stock
 (preferreds, warrants, rights, test symbols) are dropped and counted.
 
+Also skipped by default (each can be switched off): companies whose name says warrant /
+preferred / rights, likely foreign OTC or ADR symbols (5 letters ending in F or Y), and rows
+where every data column in the export is "--" (the broker has nothing on them).
+
 Prices from the file are for reference only: the screener uses the live price.
 """
 
@@ -48,6 +52,15 @@ MISSING = {"", "--", "-", "n/a", "na", "nan", "none", "null", "n.a.", "—", "�
 FOOTER_EXACT = {"total", "totals", "grand total", "average", "avg", "summary", "count"}   # whole cell only:
                                                           # real tickers like NOTE must survive
 SYMBOL_OK = re.compile(r"^[A-Z][A-Z0-9]{0,5}(-[A-Z])?$")
+# the company name says it is not an ordinary share (a real export had "Ainos Equity Warrants Exp 2027")
+NON_STOCK_NAME = re.compile(r"\bwarrants?\b|\bpreferred\b|\bdepositary shares?\b|\betf\b|\betn\b|"
+                            r"\bnotes? due\b|\brights?\s*$|\brights?\s+exp\w*", re.I)
+# five letters ending in F or Y: foreign companies traded over the counter / as ADRs (CAJFF, BRTHY).
+# They file 20-F, not 10-K, so the free SEC fallback cannot read them.
+FOREIGN_OTC = re.compile(r"^[A-Z]{4}[FY]$")
+# columns that are labels, not numbers, when deciding whether a row has any data at all
+LABEL_WORDS = ("symbol", "ticker", "description", "name", "sector", "industry", "country", "exchange",
+               "type", "company", "security", "cusip", "isin", "code")
 
 
 # ── small helpers ─────────────────────────────────────────────────────────────
@@ -153,10 +166,10 @@ def _find_header(table):
 def parse_ticker_text(text):
     """Tickers typed or pasted as free text: 'AAPL, MSFT NVDA' or one per line."""
     return parse_watchlist(("Symbol\n" + "\n".join(re.split(r"[,\s;]+", (text or "").strip()))).encode(),
-                           "pasted.csv")
+                           "pasted.csv", skip_foreign=False, skip_nodata=False)
 
 
-def parse_watchlist(data, filename="watchlist.csv"):
+def parse_watchlist(data, filename="watchlist.csv", skip_foreign=True, skip_nodata=True):
     if not data or not data.strip():
         raise ValueError("The file is empty.")
     name = (filename or "").lower()
@@ -183,12 +196,14 @@ def parse_watchlist(data, filename="watchlist.csv"):
                     break
         type_i = next((i for i, h in enumerate(norm) if h in TYPE_HEADERS or _core(h) in TYPE_HEADERS), None)
         columns = {k: header[i] for k, i in idx.items()}
+        metric_idx = [i for i, h in enumerate(norm)
+                      if h and i != sym_i and not any(wd in h for wd in LABEL_WORDS)]
     else:
         # no header: accept a single column that is all ticker-like
         first = [str(r[0] or "").strip() for r in table if r]
         probe = [_clean_symbol(x) for x in first[:20] if x]
         if probe and sum(1 for x in probe if SYMBOL_OK.match(x)) >= 0.8 * len(probe):
-            body, idx, type_i = table, {"symbol": 0}, None
+            body, idx, type_i, metric_idx = table, {"symbol": 0}, None, []
             columns = {"symbol": "(first column, no header)"}
         else:
             shown = ", ".join(str(c) for c in table[0][:8] if str(c).strip())
@@ -197,7 +212,9 @@ def parse_watchlist(data, filename="watchlist.csv"):
                              "ticker symbol column included.")
 
     rows, seen = [], set()
-    dropped = {"not common stock": 0, "duplicate": 0, "footer/blank": 0}
+    dropped = {"not common stock": 0, "duplicate": 0, "footer/blank": 0,
+               "foreign OTC/ADR": 0, "no data in export": 0}
+    skipped = {}                                   # reason -> [symbols], for display
     for r in body[:MAX_ROWS * 2]:
         cell = lambda k: (r[idx[k]] if k in idx and idx[k] < len(r) else None)
         raw = cell("symbol")
@@ -222,6 +239,20 @@ def parse_watchlist(data, filename="watchlist.csv"):
             else:
                 dropped["footer/blank"] += 1
             continue
+        desc = str(cell("name") or "") if "name" in idx else ""
+        if NON_STOCK_NAME.search(desc):
+            dropped["not common stock"] += 1
+            skipped.setdefault("not common stock", []).append(sym)
+            continue
+        if skip_foreign and FOREIGN_OTC.match(sym):
+            dropped["foreign OTC/ADR"] += 1
+            skipped.setdefault("foreign OTC/ADR", []).append(sym)
+            continue
+        if (skip_nodata and len(metric_idx) >= 3
+                and all(_is_missing(r[i] if i < len(r) else None) for i in metric_idx)):
+            dropped["no data in export"] += 1
+            skipped.setdefault("no data in export", []).append(sym)
+            continue
         if sym in seen:
             dropped["duplicate"] += 1
             continue
@@ -244,6 +275,14 @@ def parse_watchlist(data, filename="watchlist.csv"):
     if dropped["not common stock"]:
         warnings.append(f"{dropped['not common stock']} row(s) skipped: not ordinary common stock "
                         "(ETFs, preferreds, warrants, rights).")
+    def eg(lst):
+        return ", ".join(lst[:6]) + (" ..." if len(lst) > 6 else "")
+    if dropped["foreign OTC/ADR"]:
+        warnings.append(f"{dropped['foreign OTC/ADR']} likely foreign OTC/ADR symbol(s) skipped (5 letters "
+                        f"ending in F or Y; they have no US annual filings): {eg(skipped['foreign OTC/ADR'])}.")
+    if dropped["no data in export"]:
+        warnings.append(f"{dropped['no data in export']} row(s) skipped: your broker export has no data for "
+                        f"them (usually foreign or thinly traded): {eg(skipped['no data in export'])}.")
     if dropped["duplicate"]:
         warnings.append(f"{dropped['duplicate']} duplicate ticker(s) removed.")
     if "price" in idx:
@@ -256,4 +295,4 @@ def parse_watchlist(data, filename="watchlist.csv"):
         if r["sector"]:
             sectors[r["sector"]] = sectors.get(r["sector"], 0) + 1
     return {"tickers": [r["symbol"] for r in rows], "rows": rows, "warnings": warnings,
-            "columns": columns, "sectors": sectors, "dropped": dropped}
+            "columns": columns, "sectors": sectors, "dropped": dropped, "skipped": skipped}
